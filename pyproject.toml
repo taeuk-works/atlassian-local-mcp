@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "atlassian-local-mcp"
+version = "0.1.0"
+description = "macOS 및 Windows용 로컬 공유 Atlassian MCP 서버 CLI"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp-atlassian @ git+https://github.com/taeuk-works/mcp-atlassian.git@v0.24.10-oauth-width.1",
+    "platformdirs>=4.3.0",
+    "tomli-w>=1.2.0",
+    "click>=8.1.7",
+    "keyring>=25.6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+atlassian-local-mcp = "atlassian_local_mcp.cli:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/atlassian_local_mcp"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
