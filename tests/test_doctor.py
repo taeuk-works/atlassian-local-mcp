@@ -159,9 +159,9 @@ def test_check_mcp_health_bypasses_proxy_and_supports_ipv6_sse(
 
     monkeypatch.setattr("atlassian_local_mcp.doctor.build_opener", fake_build_opener)
 
-    res = check_mcp_health("::1", 9871)
+    res = check_mcp_health("::1", 47871)
     assert res.status == "ok"
-    assert captured["url"] == "http://[::1]:9871/mcp"
+    assert captured["url"] == "http://[::1]:47871/mcp"
     assert captured["content_type"] == "application/json"
     assert "text/event-stream" in captured["accept"]
     assert captured["handlers"][0].proxies == {}
@@ -172,7 +172,7 @@ def test_check_mcp_health_bypasses_proxy_and_supports_ipv6_sse(
             raise URLError("connection refused")
 
     monkeypatch.setattr("atlassian_local_mcp.doctor.build_opener", lambda *_h: FailingOpener())
-    res_fail = check_mcp_health("127.0.0.1", 9871)
+    res_fail = check_mcp_health("127.0.0.1", 47871)
     assert res_fail.status == "fail"
     assert "연결 실패" in res_fail.message
 
@@ -190,7 +190,7 @@ def test_run_doctor_full_flow(
     cfg = AppConfig(
         atlassian=AtlassianConfig(site_url="https://example.atlassian.net"),
         oauth=OAuthConfig(client_id="demo", cloud_id="cloud-1"),
-        server=ServerConfig(port=9871),
+        server=ServerConfig(port=47871),
     )
     save_config(cfg, cfg_path)
     token_path.write_text(
