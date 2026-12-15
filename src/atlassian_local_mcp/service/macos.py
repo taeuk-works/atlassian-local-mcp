@@ -39,6 +39,7 @@ def build_launchd_plist(
 
     env_vars: dict[str, str] = {
         "PYTHONUNBUFFERED": "1",
+        "PYTHONIOENCODING": "utf-8",
     }
     cfg_override = (
         config_env_override
@@ -47,6 +48,10 @@ def build_launchd_plist(
     )
     if cfg_override:
         env_vars[CONFIG_ENV_VAR] = cfg_override
+
+    if cfg.server.ca_bundle:
+        env_vars["SSL_CERT_FILE"] = cfg.server.ca_bundle
+        env_vars["REQUESTS_CA_BUNDLE"] = cfg.server.ca_bundle
 
     plist_data: dict[str, Any] = {
         "Label": label,
@@ -58,8 +63,6 @@ def build_launchd_plist(
         "StandardErrorPath": str(log_path),
         "EnvironmentVariables": env_vars,
     }
-    # cfg는 향후 포트/호스트 메타 확장이나 검증 호환을 위해 인자로 유지한다.
-    _ = cfg
     return plistlib.dumps(plist_data, fmt=plistlib.FMT_XML)
 
 
@@ -74,7 +77,9 @@ class MacOSServiceManager(ServiceManager):
         log_file: Path | None = None,
     ) -> None:
         self.label = label
-        self.plist_path = plist_path if plist_path is not None else get_default_plist_path(label)
+        self.plist_path = (
+            plist_path if plist_path is not None else get_default_plist_path(label)
+        )
         self.log_file = log_file if log_file is not None else get_log_file_path()
 
     @property
@@ -100,6 +105,7 @@ class MacOSServiceManager(ServiceManager):
                 cmd,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 check=False,
             )
         except OSError as exc:
@@ -137,7 +143,7 @@ class MacOSServiceManager(ServiceManager):
             self.plist_path.unlink()
 
     def start(self) -> None:
-        """등록된 launchd 서비스를 시작한다."""
+        """등록된 launchd 서비스를 시작한다. 이미 실행 중이면 강제 종료하지 않는다."""
         if not self.plist_path.exists():
             raise ServiceError(
                 f"plist 파일이 없습니다({self.plist_path}). "
@@ -145,7 +151,7 @@ class MacOSServiceManager(ServiceManager):
             )
         check_proc = self._run_launchctl(["print", self.service_target], check=False)
         if check_proc.returncode == 0:
-            self._run_launchctl(["kickstart", "-k", self.service_target])
+            self._run_launchctl(["kickstart", self.service_target])
         else:
             self._run_launchctl(["bootstrap", self.gui_domain, str(self.plist_path)])
 
@@ -154,7 +160,7 @@ class MacOSServiceManager(ServiceManager):
         self._run_launchctl(["bootout", self.service_target], check=False)
 
     def restart(self) -> None:
-        """launchd 서비스를 재시작한다."""
+        """launchd 서비스를 강제 재시작한다."""
         if not self.plist_path.exists():
             raise ServiceError(
                 f"plist 파일이 없습니다({self.plist_path}). "

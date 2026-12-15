@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -64,6 +65,47 @@ def get_attachments_dir() -> Path:
     return get_mcp_atlassian_dir() / "files"
 
 
+def is_loopback_host(host: str) -> bool:
+    """주어진 호스트가 로컬 루프백(localhost, 127.0.0.0/8, ::1)인지 판별한다."""
+    cleaned = host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def format_http_url(host: str, port: int, path: str = "/mcp") -> str:
+    """IPv4/IPv6 호스트를 포함한 로컬 HTTP 엔드포인트 URL을 안전하게 포맷한다."""
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+
+    if cleaned in ("", "0.0.0.0"):
+        connect_host = "127.0.0.1"
+    elif cleaned == "::":
+        connect_host = "::1"
+    else:
+        connect_host = cleaned
+
+    normalized_path = path if (not path or path.startswith("/")) else f"/{path}"
+
+    try:
+        ip_obj = ipaddress.ip_address(connect_host)
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            return f"http://[{connect_host}]:{port}{normalized_path}"
+    except ValueError:
+        if ":" in connect_host:
+            return f"http://[{connect_host}]:{port}{normalized_path}"
+
+    return f"http://{connect_host}:{port}{normalized_path}"
+
+
 def normalize_url(url: str, *, field_name: str = "URL") -> str:
     """URL의 앞뒤 공백과 끝 슬래시를 제거하고 http/https 형식을 검증한다."""
     cleaned = url.strip().rstrip("/")
@@ -96,6 +138,59 @@ def parse_csv_items(raw: str | None) -> list[str]:
     if not raw:
         return []
     return _dedupe_str_list(raw.split(","))
+
+
+def _require_str(
+    section: dict[str, Any],
+    key: str,
+    *,
+    section_name: str,
+    default: str = "",
+) -> str:
+    """딕셔너리 값이 문자열인지 엄격하게 검증한다."""
+    if key not in section:
+        return default
+    value = section[key]
+    if not isinstance(value, str):
+        raise ConfigError(
+            f"[{section_name}].{key} 값은 문자열이어야 합니다: {value!r}"
+        )
+    return value
+
+
+def _require_bool(
+    section: dict[str, Any],
+    key: str,
+    *,
+    section_name: str,
+    default: bool,
+) -> bool:
+    """딕셔너리 값이 불리언인지 엄격하게 검증한다."""
+    if key not in section:
+        return default
+    value = section[key]
+    if not isinstance(value, bool):
+        raise ConfigError(
+            f"[{section_name}].{key} 값은 불리언(true/false)이어야 합니다: {value!r}"
+        )
+    return value
+
+
+def _require_str_list(
+    section: dict[str, Any],
+    key: str,
+    *,
+    section_name: str,
+) -> list[str]:
+    """딕셔너리 값이 문자열 리스트인지 엄격하게 검증한다."""
+    if key not in section:
+        return []
+    value = section[key]
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ConfigError(
+            f"[{section_name}].{key} 값은 문자열 배열(list[str])이어야 합니다: {value!r}"
+        )
+    return list(value)
 
 
 @dataclass
@@ -155,6 +250,7 @@ class ServerConfig:
     profile: str = DEFAULT_PROFILE
     allow_global_cred_fallback: bool = True
     use_system_truststore: bool = True
+    ca_bundle: str = ""
     extra_tools: list[str] = field(default_factory=list)
     disabled_tools: list[str] = field(default_factory=list)
 
@@ -168,11 +264,29 @@ class ServerConfig:
                 f"server.port는 1~65535 범위여야 합니다: {self.port}"
             )
 
+        if not isinstance(self.allow_global_cred_fallback, bool):
+            raise ConfigError(
+                "server.allow_global_cred_fallback 값은 불리언이어야 합니다."
+            )
+        if not isinstance(self.use_system_truststore, bool):
+            raise ConfigError(
+                "server.use_system_truststore 값은 불리언이어야 합니다."
+            )
+
+        # 비루프백 인터페이스에 전역 자격 증명 폴백을 켜면 외부에 인증된 MCP가 노출된다.
+        if self.allow_global_cred_fallback and not is_loopback_host(self.host):
+            raise ConfigError(
+                f"보안 정책 위반: 비루프백 호스트('{self.host}')에서는 "
+                "allow_global_cred_fallback=true를 사용할 수 없습니다. "
+                "로컬 전용 바인딩(127.0.0.1, localhost, ::1)을 사용하세요."
+            )
+
         try:
             self.profile = validate_profile(self.profile)
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
 
+        self.ca_bundle = self.ca_bundle.strip()
         self.extra_tools = _dedupe_str_list(self.extra_tools)
         self.disabled_tools = _dedupe_str_list(self.disabled_tools)
 
@@ -210,6 +324,8 @@ class AppConfig:
             "allow_global_cred_fallback": self.server.allow_global_cred_fallback,
             "use_system_truststore": self.server.use_system_truststore,
         }
+        if self.server.ca_bundle:
+            server_dict["ca_bundle"] = self.server.ca_bundle
         if self.server.extra_tools:
             server_dict["extra_tools"] = list(self.server.extra_tools)
         if self.server.disabled_tools:
@@ -223,7 +339,7 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AppConfig:
-        """TOML 파싱 결과 딕셔너리에서 AppConfig를 생성·검증한다."""
+        """TOML 파싱 결과 딕셔너리에서 AppConfig를 생성·엄격 검증한다."""
         if not isinstance(data, dict):
             raise ConfigError("설정 파일 최상위 구조가 올바르지 않습니다.")
 
@@ -239,32 +355,60 @@ class AppConfig:
             raise ConfigError("[server] 섹션 형식이 잘못되었습니다.")
 
         atlassian_cfg = AtlassianConfig(
-            site_url=str(atlassian_raw.get("site_url", "")),
-            confluence_url=str(atlassian_raw.get("confluence_url", "")),
-            jira_url=str(atlassian_raw.get("jira_url", "")),
-            jira_projects=list(atlassian_raw.get("jira_projects", [])),
-            confluence_spaces=list(atlassian_raw.get("confluence_spaces", [])),
+            site_url=_require_str(atlassian_raw, "site_url", section_name="atlassian"),
+            confluence_url=_require_str(
+                atlassian_raw, "confluence_url", section_name="atlassian"
+            ),
+            jira_url=_require_str(atlassian_raw, "jira_url", section_name="atlassian"),
+            jira_projects=_require_str_list(
+                atlassian_raw, "jira_projects", section_name="atlassian"
+            ),
+            confluence_spaces=_require_str_list(
+                atlassian_raw, "confluence_spaces", section_name="atlassian"
+            ),
         )
 
         oauth_cfg = OAuthConfig(
-            client_id=str(oauth_raw.get("client_id", "")),
-            cloud_id=str(oauth_raw.get("cloud_id", "")),
-            redirect_uri=str(oauth_raw.get("redirect_uri", DEFAULT_REDIRECT_URI)),
-            scope_override=str(oauth_raw.get("scope_override", "")),
+            client_id=_require_str(oauth_raw, "client_id", section_name="oauth"),
+            cloud_id=_require_str(oauth_raw, "cloud_id", section_name="oauth"),
+            redirect_uri=_require_str(
+                oauth_raw,
+                "redirect_uri",
+                section_name="oauth",
+                default=DEFAULT_REDIRECT_URI,
+            ),
+            scope_override=_require_str(
+                oauth_raw, "scope_override", section_name="oauth"
+            ),
         )
 
         server_cfg = ServerConfig(
-            host=str(server_raw.get("host", DEFAULT_HOST)),
+            host=_require_str(
+                server_raw, "host", section_name="server", default=DEFAULT_HOST
+            ),
             port=server_raw.get("port", DEFAULT_PORT),
-            profile=str(server_raw.get("profile", DEFAULT_PROFILE)),
-            allow_global_cred_fallback=bool(
-                server_raw.get("allow_global_cred_fallback", True)
+            profile=_require_str(
+                server_raw, "profile", section_name="server", default=DEFAULT_PROFILE
             ),
-            use_system_truststore=bool(
-                server_raw.get("use_system_truststore", True)
+            allow_global_cred_fallback=_require_bool(
+                server_raw,
+                "allow_global_cred_fallback",
+                section_name="server",
+                default=True,
             ),
-            extra_tools=list(server_raw.get("extra_tools", [])),
-            disabled_tools=list(server_raw.get("disabled_tools", [])),
+            use_system_truststore=_require_bool(
+                server_raw,
+                "use_system_truststore",
+                section_name="server",
+                default=True,
+            ),
+            ca_bundle=_require_str(server_raw, "ca_bundle", section_name="server"),
+            extra_tools=_require_str_list(
+                server_raw, "extra_tools", section_name="server"
+            ),
+            disabled_tools=_require_str_list(
+                server_raw, "disabled_tools", section_name="server"
+            ),
         )
 
         return cls(atlassian=atlassian_cfg, oauth=oauth_cfg, server=server_cfg)
@@ -283,7 +427,9 @@ def load_config(path: Path | None = None) -> AppConfig:
         raw_text = target.read_text(encoding="utf-8")
         parsed = tomllib.loads(raw_text)
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"설정 파일을 읽는 중 오류가 발생했습니다 ({target}): {exc}") from exc
+        raise ConfigError(
+            f"설정 파일을 읽는 중 오류가 발생했습니다 ({target}): {exc}"
+        ) from exc
 
     return AppConfig.from_dict(parsed)
 

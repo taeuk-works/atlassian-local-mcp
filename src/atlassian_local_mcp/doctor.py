@@ -9,17 +9,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from atlassian_local_mcp import __version__
 from atlassian_local_mcp.config import (
     AppConfig,
     ConfigError,
+    format_http_url,
     get_attachments_dir,
     get_config_path,
-    get_token_file_path,
     load_config,
 )
+from atlassian_local_mcp.runner import load_oauth_token_data
 from atlassian_local_mcp.secrets import SecretStorageError, get_client_secret
 from atlassian_local_mcp.service import (
     ServiceError,
@@ -140,33 +141,20 @@ def check_oauth_token(
     *,
     token_path: Path | None = None,
     now: float | None = None,
+    allow_keyring: bool | None = None,
 ) -> CheckResult:
-    """OAuth 토큰 파일 존재 여부 및 만료 잔여 시간을 점검한다."""
-    target = token_path if token_path is not None else get_token_file_path(client_id)
-    if not target.is_file():
+    """OAuth 토큰 파일(또는 keyring 폴백) 존재 여부 및 만료 잔여 시간을 점검한다."""
+    data, source = load_oauth_token_data(
+        client_id,
+        token_path=token_path,
+        allow_keyring=allow_keyring,
+    )
+    if data is None:
         return CheckResult(
             name="OAuth 토큰",
             status="fail",
-            message=f"토큰 파일이 없습니다: {target}",
+            message=f"유효한 OAuth 토큰을 찾을 수 없습니다 ({source}).",
             hint="atlassian-local-mcp auth 명령으로 OAuth 인증을 진행하세요.",
-        )
-
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return CheckResult(
-            name="OAuth 토큰",
-            status="fail",
-            message=f"토큰 파일을 파싱할 수 없습니다: {exc}",
-            hint="atlassian-local-mcp auth 명령으로 재인증하세요.",
-        )
-
-    if not isinstance(data, dict):
-        return CheckResult(
-            name="OAuth 토큰",
-            status="fail",
-            message="토큰 파일 JSON 형식이 올바르지 않습니다.",
-            hint="atlassian-local-mcp auth 명령으로 재인증하세요.",
         )
 
     has_refresh = bool(data.get("refresh_token"))
@@ -175,7 +163,7 @@ def check_oauth_token(
         return CheckResult(
             name="OAuth 토큰",
             status="warn",
-            message=f"토큰 파일은 존재하지만 만료 시각(expires_at)을 확인할 수 없습니다 ({target}).",
+            message=f"토큰은 존재하지만 만료 시각(expires_at)을 확인할 수 없습니다 ({source}).",
             hint="문제가 발생하면 atlassian-local-mcp auth로 재인증하세요.",
         )
 
@@ -213,7 +201,7 @@ def check_oauth_token(
     return CheckResult(
         name="OAuth 토큰",
         status="ok",
-        message=f"유효함 ({remaining_text} 남음)",
+        message=f"유효함 ({remaining_text} 남음, 출처: {source})",
     )
 
 
@@ -334,9 +322,8 @@ def check_mcp_health(
     *,
     timeout: float = 5.0,
 ) -> CheckResult:
-    """로컬 MCP 엔드포인트에 JSON-RPC initialize 요청을 보내 헬스체크를 수행한다."""
-    target_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    url = f"http://{target_host}:{port}/mcp"
+    """로컬 MCP 엔드포인트에 시스템 프록시를 우회해 JSON-RPC initialize 헬스체크를 수행한다."""
+    url = format_http_url(host, port, "/mcp")
 
     body = json.dumps(
         {
@@ -364,8 +351,10 @@ def check_mcp_health(
         method="POST",
     )
 
+    # 사내 HTTP_PROXY 환경변수가 로컬 루프백 호출을 가로채지 않도록 프록시를 우회한다.
+    opener = build_opener(ProxyHandler({}))
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             content_type = resp.headers.get("Content-Type", "")
             raw_body = resp.read().decode("utf-8", errors="replace")
     except HTTPError as exc:

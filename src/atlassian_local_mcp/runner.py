@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
+import ssl
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -14,10 +17,15 @@ from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+import keyring
+from keyring.errors import KeyringError
+
 from atlassian_local_mcp.config import (
     AppConfig,
+    ConfigError,
     get_attachments_dir,
     get_token_file_path,
+    is_loopback_host,
     normalize_url,
     save_config,
 )
@@ -25,6 +33,8 @@ from atlassian_local_mcp.presets import get_scopes_string, get_tools_csv
 from atlassian_local_mcp.secrets import SecretStorageError, get_client_secret
 
 ACCESSIBLE_RESOURCES_URL = "https://api.atlassian.com/oauth/token/accessible-resources"
+MCP_ATLASSIAN_OAUTH_KEYRING_SERVICE = "mcp-atlassian-oauth"
+DEFAULT_SHUTDOWN_TIMEOUT = 8.0
 
 
 def build_env(
@@ -35,7 +45,22 @@ def build_env(
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """mcp-atlassian 실행용 환경변수 딕셔너리를 구성한다."""
+    # 런타임 변조 대비 이중 보안 차단: 비루프백 호스트 + 전역 자격 증명 폴백 금지
+    if (
+        not stdio
+        and cfg.server.allow_global_cred_fallback
+        and not is_loopback_host(cfg.server.host)
+    ):
+        raise ConfigError(
+            f"보안 정책 위반: 비루프백 호스트('{cfg.server.host}')에서는 "
+            "ALLOW_GLOBAL_CRED_FALLBACK=true를 허용하지 않습니다."
+        )
+
     env = dict(os.environ if base_env is None else base_env)
+
+    # 백그라운드/Windows pythonw 환경에서 로그 버퍼링 및 UTF-8 인코딩 문제 방지
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
 
     scope_str = cfg.oauth.scope_override or get_scopes_string(cfg.server.profile)
     tools_csv = get_tools_csv(
@@ -55,6 +80,11 @@ def build_env(
     env["MCP_ATLASSIAN_USE_SYSTEM_TRUSTSTORE"] = (
         "true" if cfg.server.use_system_truststore else "false"
     )
+
+    # 사내 CA 번들이 지정된 경우 표준 TLS 환경변수로 일관 전달한다.
+    if cfg.server.ca_bundle:
+        env["SSL_CERT_FILE"] = cfg.server.ca_bundle
+        env["REQUESTS_CA_BUNDLE"] = cfg.server.ca_bundle
 
     # 선택 항목은 값이 있을 때만 설정하고, 없으면 기존 환경변수 잔여값을 제거한다.
     if cfg.oauth.cloud_id:
@@ -123,13 +153,36 @@ def _require_client_secret(cfg: AppConfig) -> str:
     return secret
 
 
+def _terminate_child_gracefully(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+) -> int:
+    """자식 프로세스에 종료 시그널을 전달하고 제한 시간 초과 시 강제 종료한다."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            return proc.wait()
+    return proc.returncode if proc.returncode is not None else 0
+
+
 def run_server(
     cfg: AppConfig,
     *,
     stdio: bool = False,
     log_file: Path | None = None,
+    shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
 ) -> int:
-    """mcp-atlassian 서버를 HTTP(streamable-http) 또는 stdio 모드로 실행한다."""
+    """mcp-atlassian 서버를 Popen으로 실행하고 SIGTERM/SIGINT를 자식 프로세스에 안전하게 전달한다."""
     client_secret = _require_client_secret(cfg)
     executable = find_mcp_atlassian_executable()
     env = build_env(cfg, client_secret, stdio=stdio)
@@ -152,23 +205,70 @@ def run_server(
             "/mcp",
         ]
 
-    try:
-        if log_file is not None and not stdio:
-            log_file.parent.mkdir(parents=True, exist_ok=True)
-            with log_file.open("a", encoding="utf-8") as fp:
-                completed = subprocess.run(
-                    cmd,
-                    env=env,
-                    stdout=fp,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                )
-            return completed.returncode
+    popen_kwargs: dict[str, Any] = {"env": env}
+    if not stdio and sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        popen_kwargs["stdin"] = subprocess.DEVNULL
 
-        completed = subprocess.run(cmd, env=env, check=False)
-        return completed.returncode
-    except KeyboardInterrupt:
-        return 0
+    log_fp = None
+    if log_file is not None and not stdio:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_fp = log_file.open("a", encoding="utf-8")
+        popen_kwargs["stdout"] = log_fp
+        popen_kwargs["stderr"] = subprocess.STDOUT
+
+    proc: subprocess.Popen[Any] | None = None
+    previous_handlers: dict[int, Any] = {}
+    can_register_signals = threading.current_thread() is threading.main_thread()
+    stop_requested = False
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+        if can_register_signals:
+            for sig_name in ("SIGTERM", "SIGINT"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None:
+                    continue
+                try:
+                    previous_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_signal)
+                except (OSError, ValueError):
+                    pass
+
+        while True:
+            try:
+                returncode = proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if stop_requested:
+                    _terminate_child_gracefully(proc, timeout=shutdown_timeout)
+                    return 0
+            except KeyboardInterrupt:
+                stop_requested = True
+                _terminate_child_gracefully(proc, timeout=shutdown_timeout)
+                return 0
+
+        return 0 if stop_requested else returncode
+    finally:
+        for sig, prev in previous_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        if proc is not None and proc.poll() is None:
+            _terminate_child_gracefully(proc, timeout=shutdown_timeout)
+        if log_fp is not None:
+            log_fp.close()
 
 
 def run_oauth_setup(cfg: AppConfig) -> int:
@@ -201,13 +301,63 @@ def read_token_file(
     return data if isinstance(data, dict) else None
 
 
+def read_token_from_keyring(client_id: str) -> dict[str, Any] | None:
+    """mcp-atlassian이 keyring에 저장한 OAuth 토큰 JSON을 폴백 조회한다."""
+    cleaned = client_id.strip()
+    if not cleaned:
+        return None
+
+    for username in (f"oauth-{cleaned}", cleaned):
+        try:
+            raw = keyring.get_password(MCP_ATLASSIAN_OAUTH_KEYRING_SERVICE, username)
+        except KeyringError:
+            return None
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def load_oauth_token_data(
+    client_id: str,
+    *,
+    token_path: Path | None = None,
+    allow_keyring: bool | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """토큰 파일을 우선 조회하고, 없으면 keyring에서 폴백 조회한다.
+
+    반환값은 (토큰 딕셔너리 또는 None, 출처 문자열) 튜플이다.
+    """
+    target = token_path if token_path is not None else get_token_file_path(client_id)
+    file_data = read_token_file(client_id, token_path=target)
+    if file_data is not None:
+        return file_data, str(target)
+
+    # 명시적인 token_path가 주어지지 않은 경우 기본적으로 keyring 폴백을 시도한다.
+    use_keyring = (token_path is None) if allow_keyring is None else allow_keyring
+    if use_keyring:
+        keyring_data = read_token_from_keyring(client_id)
+        if keyring_data is not None:
+            return keyring_data, f"keyring({MCP_ATLASSIAN_OAUTH_KEYRING_SERVICE})"
+
+    return None, str(target)
+
+
 def discover_cloud_id_from_token_file(
     client_id: str,
     *,
     token_path: Path | None = None,
+    allow_keyring: bool | None = None,
 ) -> str | None:
-    """OAuth 토큰 파일에서 cloud_id 값을 추출한다."""
-    data = read_token_file(client_id, token_path=token_path)
+    """OAuth 토큰 파일(또는 keyring 폴백)에서 cloud_id 값을 추출한다."""
+    data, _ = load_oauth_token_data(
+        client_id, token_path=token_path, allow_keyring=allow_keyring
+    )
     if not data:
         return None
     cloud_id = data.get("cloud_id")
@@ -216,10 +366,32 @@ def discover_cloud_id_from_token_file(
     return None
 
 
+def _build_ssl_context(
+    *,
+    use_system_truststore: bool = True,
+    ca_bundle: str = "",
+) -> ssl.SSLContext:
+    """사내 CA 번들 또는 시스템 truststore를 반영한 SSLContext를 생성한다."""
+    if ca_bundle.strip():
+        return ssl.create_default_context(cafile=ca_bundle.strip())
+
+    if use_system_truststore:
+        try:
+            import truststore
+
+            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        except ImportError:
+            pass
+
+    return ssl.create_default_context()
+
+
 def fetch_accessible_resources(
     access_token: str,
     *,
     timeout: float = 10.0,
+    use_system_truststore: bool = True,
+    ca_bundle: str = "",
 ) -> list[dict[str, Any]]:
     """Atlassian OAuth accessible-resources API를 호출해 접근 가능한 사이트 목록을 조회한다."""
     req = Request(
@@ -230,8 +402,12 @@ def fetch_accessible_resources(
         },
         method="GET",
     )
+    ssl_ctx = _build_ssl_context(
+        use_system_truststore=use_system_truststore,
+        ca_bundle=ca_bundle,
+    )
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
             raw = resp.read().decode("utf-8")
     except (URLError, OSError) as exc:
         raise RuntimeError(
@@ -284,17 +460,28 @@ def resolve_and_save_cloud_id(
     *,
     config_path: Path | None = None,
     token_path: Path | None = None,
+    allow_keyring: bool | None = None,
 ) -> str | None:
-    """토큰 파일 또는 accessible-resources API에서 cloud_id를 탐지해 config.toml에 저장한다."""
+    """토큰 파일/keyring 또는 accessible-resources API에서 cloud_id를 탐지해 config.toml에 저장한다."""
     cloud_id = discover_cloud_id_from_token_file(
-        cfg.oauth.client_id, token_path=token_path
+        cfg.oauth.client_id,
+        token_path=token_path,
+        allow_keyring=allow_keyring,
     )
 
     if not cloud_id:
-        token_data = read_token_file(cfg.oauth.client_id, token_path=token_path)
+        token_data, _ = load_oauth_token_data(
+            cfg.oauth.client_id,
+            token_path=token_path,
+            allow_keyring=allow_keyring,
+        )
         access_token = token_data.get("access_token") if token_data else None
         if isinstance(access_token, str) and access_token.strip():
-            resources = fetch_accessible_resources(access_token.strip())
+            resources = fetch_accessible_resources(
+                access_token.strip(),
+                use_system_truststore=cfg.server.use_system_truststore,
+                ca_bundle=cfg.server.ca_bundle,
+            )
             cloud_id = match_cloud_id_for_site(resources, cfg.atlassian.site_url)
 
     if cloud_id and cfg.oauth.cloud_id != cloud_id:

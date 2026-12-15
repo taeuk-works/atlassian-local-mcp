@@ -21,9 +21,11 @@ from atlassian_local_mcp.config import (
     ConfigError,
     OAuthConfig,
     ServerConfig,
+    format_http_url,
     get_attachments_dir,
     get_log_file_path,
     load_config,
+    normalize_url,
     parse_csv_items,
     save_config,
 )
@@ -53,6 +55,14 @@ def _fail(message: str, *, code: int = 1) -> None:
     raise SystemExit(code)
 
 
+def _load_existing_config_silently() -> AppConfig | None:
+    """기존 설정 파일이 존재하고 유효하면 로드하고, 없으면 None을 반환한다."""
+    try:
+        return load_config()
+    except ConfigError:
+        return None
+
+
 @click.group(help="로컬 공유 Atlassian MCP 서버 설정·인증·서비스 관리 CLI")
 @click.version_option(version=__version__, prog_name="atlassian-local-mcp")
 def main() -> None:
@@ -60,14 +70,50 @@ def main() -> None:
 
 
 @main.command("init", help="Atlassian 사이트 및 OAuth 앱 초기 설정을 생성한다.")
-@click.option("--site-url", type=str, default=None, help="Atlassian 사이트 URL (예: https://your-site.atlassian.net)")
-@click.option("--confluence-url", type=str, default=None, help="Confluence URL (미지정 시 <site-url>/wiki)")
-@click.option("--jira-url", type=str, default=None, help="Jira URL (미지정 시 <site-url>)")
+@click.option(
+    "--site-url",
+    type=str,
+    default=None,
+    help="Atlassian 사이트 URL (예: https://your-site.atlassian.net)",
+)
+@click.option(
+    "--confluence-url",
+    type=str,
+    default=None,
+    help="Confluence URL (미지정 시 <site-url>/wiki)",
+)
+@click.option(
+    "--jira-url",
+    type=str,
+    default=None,
+    help="Jira URL (미지정 시 <site-url>)",
+)
 @click.option("--client-id", type=str, default=None, help="Atlassian OAuth 3LO 앱 Client ID")
-@click.option("--client-secret", type=str, default=None, help="Atlassian OAuth 3LO 앱 Client Secret")
-@click.option("--cloud-id", type=str, default="", help="Atlassian Cloud ID (선택, auth 시 자동 탐지)")
-@click.option("--jira-projects", type=str, default=None, help="허용 Jira 프로젝트 키 목록 (쉼표 구분, 선택)")
-@click.option("--confluence-spaces", type=str, default=None, help="허용 Confluence 스페이스 키 목록 (쉼표 구분, 선택)")
+@click.option(
+    "--client-secret",
+    type=str,
+    default=None,
+    envvar="ATLASSIAN_OAUTH_CLIENT_SECRET",
+    help="Atlassian OAuth 3LO 앱 Client Secret (환경변수 ATLASSIAN_OAUTH_CLIENT_SECRET 지원)",
+)
+@click.option(
+    "--cloud-id",
+    type=str,
+    default=None,
+    help="Atlassian Cloud ID (선택, 미지정 시 기존 값 유지 또는 auth 시 자동 탐지)",
+)
+@click.option(
+    "--jira-projects",
+    type=str,
+    default=None,
+    help="허용 Jira 프로젝트 키 목록 (쉼표 구분, 선택)",
+)
+@click.option(
+    "--confluence-spaces",
+    type=str,
+    default=None,
+    help="허용 Confluence 스페이스 키 목록 (쉼표 구분, 선택)",
+)
 @click.option("--port", type=int, default=None, help=f"로컬 HTTP 포트 (기본: {DEFAULT_PORT})")
 @click.option(
     "--profile",
@@ -78,9 +124,14 @@ def main() -> None:
 @click.option(
     "--redirect-uri",
     type=str,
-    default=DEFAULT_REDIRECT_URI,
-    show_default=True,
-    help="OAuth Redirect URI",
+    default=None,
+    help=f"OAuth Redirect URI (기본: {DEFAULT_REDIRECT_URI})",
+)
+@click.option(
+    "--ca-bundle",
+    type=str,
+    default=None,
+    help="사내 사설 CA 인증서 번들 경로 (선택)",
 )
 @click.option(
     "--non-interactive",
@@ -94,15 +145,18 @@ def init_cmd(
     jira_url: str | None,
     client_id: str | None,
     client_secret: str | None,
-    cloud_id: str,
+    cloud_id: str | None,
     jira_projects: str | None,
     confluence_spaces: str | None,
     port: int | None,
     profile: str | None,
-    redirect_uri: str,
+    redirect_uri: str | None,
+    ca_bundle: str | None,
     non_interactive: bool,
 ) -> None:
-    """초기 설정 파일(config.toml)과 keyring 시크릿을 저장한다."""
+    """초기 설정 파일(config.toml)과 keyring 시크릿을 저장한다. 재실행 시 기존 부가 설정을 보존한다."""
+    existing = _load_existing_config_silently()
+
     if non_interactive:
         missing = [
             flag
@@ -120,35 +174,59 @@ def init_cmd(
         final_site_url = site_url or ""
         final_client_id = client_id or ""
         final_client_secret = client_secret or ""
-        final_jira_projects = parse_csv_items(jira_projects)
-        final_confluence_spaces = parse_csv_items(confluence_spaces)
-        final_port = port if port is not None else DEFAULT_PORT
-        final_profile = (profile or DEFAULT_PROFILE).lower()
+        final_jira_projects = (
+            parse_csv_items(jira_projects)
+            if jira_projects is not None
+            else (list(existing.atlassian.jira_projects) if existing else [])
+        )
+        final_confluence_spaces = (
+            parse_csv_items(confluence_spaces)
+            if confluence_spaces is not None
+            else (list(existing.atlassian.confluence_spaces) if existing else [])
+        )
+        final_port = (
+            port
+            if port is not None
+            else (existing.server.port if existing else DEFAULT_PORT)
+        )
+        final_profile = (
+            profile
+            if profile is not None
+            else (existing.server.profile if existing else DEFAULT_PROFILE)
+        ).lower()
     else:
         click.echo("Atlassian 로컬 MCP 서버 초기 설정을 시작합니다.\n")
         final_site_url = site_url or click.prompt(
-            "Atlassian 사이트 URL (예: https://your-site.atlassian.net)"
+            "Atlassian 사이트 URL (예: https://your-site.atlassian.net)",
+            default=existing.atlassian.site_url if existing else None,
         )
-        final_client_id = client_id or click.prompt("OAuth Client ID")
+        final_client_id = client_id or click.prompt(
+            "OAuth Client ID",
+            default=existing.oauth.client_id if existing else None,
+        )
         final_client_secret = client_secret or click.prompt(
             "OAuth Client Secret", hide_input=True
         )
+        existing_jira_csv = ",".join(existing.atlassian.jira_projects) if existing else ""
         jira_raw = (
             jira_projects
             if jira_projects is not None
             else click.prompt(
                 "허용할 Jira 프로젝트 키 (쉼표 구분, 전체 허용은 빈칸)",
-                default="",
-                show_default=False,
+                default=existing_jira_csv,
+                show_default=bool(existing_jira_csv),
             )
+        )
+        existing_spaces_csv = (
+            ",".join(existing.atlassian.confluence_spaces) if existing else ""
         )
         spaces_raw = (
             confluence_spaces
             if confluence_spaces is not None
             else click.prompt(
                 "허용할 Confluence 스페이스 키 (쉼표 구분, 전체 허용은 빈칸)",
-                default="",
-                show_default=False,
+                default=existing_spaces_csv,
+                show_default=bool(existing_spaces_csv),
             )
         )
         final_jira_projects = parse_csv_items(jira_raw)
@@ -156,7 +234,11 @@ def init_cmd(
         final_port = (
             port
             if port is not None
-            else click.prompt("로컬 MCP 서버 포트", type=int, default=DEFAULT_PORT)
+            else click.prompt(
+                "로컬 MCP 서버 포트",
+                type=int,
+                default=existing.server.port if existing else DEFAULT_PORT,
+            )
         )
         final_profile = (
             profile
@@ -164,28 +246,73 @@ def init_cmd(
             else click.prompt(
                 "도구 프로파일",
                 type=click.Choice(list(PROFILES.keys()), case_sensitive=False),
-                default=DEFAULT_PROFILE,
+                default=existing.server.profile if existing else DEFAULT_PROFILE,
             )
         ).lower()
+
+    # 재실행 시 기존 부가 설정(cloud_id, extra_tools, disabled_tools, scope_override 등) 보존
+    try:
+        normalized_new_site = normalize_url(final_site_url, field_name="site_url")
+    except ConfigError as exc:
+        _fail(str(exc))
+        return
+
+    same_site = existing is not None and existing.atlassian.site_url == normalized_new_site
+    final_confluence_url = (
+        confluence_url
+        if confluence_url is not None
+        else (existing.atlassian.confluence_url if same_site and existing else "")
+    )
+    final_jira_url = (
+        jira_url
+        if jira_url is not None
+        else (existing.atlassian.jira_url if same_site and existing else "")
+    )
+    final_cloud_id = (
+        cloud_id
+        if cloud_id is not None
+        else (existing.oauth.cloud_id if same_site and existing else "")
+    )
+    final_redirect_uri = (
+        redirect_uri
+        if redirect_uri is not None
+        else (existing.oauth.redirect_uri if existing else DEFAULT_REDIRECT_URI)
+    )
+    final_scope_override = existing.oauth.scope_override if existing else ""
+    final_ca_bundle = (
+        ca_bundle
+        if ca_bundle is not None
+        else (existing.server.ca_bundle if existing else "")
+    )
 
     try:
         cfg = AppConfig(
             atlassian=AtlassianConfig(
-                site_url=final_site_url,
-                confluence_url=confluence_url or "",
-                jira_url=jira_url or "",
+                site_url=normalized_new_site,
+                confluence_url=final_confluence_url,
+                jira_url=final_jira_url,
                 jira_projects=final_jira_projects,
                 confluence_spaces=final_confluence_spaces,
             ),
             oauth=OAuthConfig(
                 client_id=final_client_id,
-                cloud_id=cloud_id,
-                redirect_uri=redirect_uri,
+                cloud_id=final_cloud_id,
+                redirect_uri=final_redirect_uri,
+                scope_override=final_scope_override,
             ),
             server=ServerConfig(
-                host=DEFAULT_HOST,
+                host=existing.server.host if existing else DEFAULT_HOST,
                 port=final_port,
                 profile=final_profile,
+                allow_global_cred_fallback=(
+                    existing.server.allow_global_cred_fallback if existing else True
+                ),
+                use_system_truststore=(
+                    existing.server.use_system_truststore if existing else True
+                ),
+                ca_bundle=final_ca_bundle,
+                extra_tools=list(existing.server.extra_tools) if existing else [],
+                disabled_tools=list(existing.server.disabled_tools) if existing else [],
             ),
         )
         set_client_secret(cfg.oauth.client_id, final_client_secret)
@@ -196,11 +323,14 @@ def init_cmd(
         _fail(str(exc))
         return
 
+    endpoint_url = format_http_url(cfg.server.host, cfg.server.port, "/mcp")
     click.echo(f"설정을 저장했습니다: {saved_path}")
     click.echo(f"- Confluence URL: {cfg.atlassian.confluence_url}")
     click.echo(f"- Jira URL:       {cfg.atlassian.jira_url}")
-    click.echo(f"- 프로파일:       {cfg.server.profile} (도구 {len(PROFILES[cfg.server.profile])}개)")
-    click.echo(f"- 엔드포인트:     http://{cfg.server.host}:{cfg.server.port}/mcp")
+    click.echo(
+        f"- 프로파일:       {cfg.server.profile} (도구 {len(PROFILES[cfg.server.profile])}개)"
+    )
+    click.echo(f"- 엔드포인트:     {endpoint_url}")
     click.echo(f"- 첨부 디렉터리:  {attachments_dir}")
     click.echo("\n다음 단계: 'atlassian-local-mcp auth'를 실행해 OAuth 인증을 완료하세요.")
 
@@ -216,7 +346,10 @@ def auth_cmd() -> None:
         return
 
     if exit_code != 0:
-        _fail(f"OAuth 인증이 정상 완료되지 않았습니다 (exit={exit_code}).", code=exit_code)
+        _fail(
+            f"OAuth 인증이 정상 완료되지 않았습니다 (exit={exit_code}).",
+            code=exit_code,
+        )
 
     try:
         detected_cloud_id = resolve_and_save_cloud_id(cfg)
@@ -235,28 +368,36 @@ def auth_cmd() -> None:
 @main.command("serve", help="로컬 MCP 서버를 포그라운드로 실행한다.")
 @click.option("--stdio", is_flag=True, default=False, help="HTTP 대신 stdio 트랜스포트로 실행")
 @click.option(
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="사용할 config.toml 파일 경로 오버라이드",
+)
+@click.option(
     "--log-file",
     type=click.Path(path_type=Path),
     default=None,
     help="HTTP 모드 표준출력/에러를 기록할 로그 파일 경로",
 )
-def serve_cmd(stdio: bool, log_file: Path | None) -> None:
+def serve_cmd(stdio: bool, config_path: Path | None, log_file: Path | None) -> None:
     """mcp-atlassian 서버를 실행한다."""
     try:
-        cfg = load_config()
+        cfg = load_config(config_path)
     except ConfigError as exc:
         _fail(str(exc))
         return
 
     if not stdio and is_port_in_use(cfg.server.host, cfg.server.port):
+        endpoint_url = format_http_url(cfg.server.host, cfg.server.port, "")
         _fail(
-            f"포트 {cfg.server.host}:{cfg.server.port}이(가) 이미 사용 중입니다. "
+            f"엔드포인트 {endpoint_url} 포트가 이미 사용 중입니다. "
             "기존 서비스 상태를 확인하세요 (atlassian-local-mcp service status)."
         )
 
     try:
         exit_code = run_server(cfg, stdio=stdio, log_file=log_file)
-    except (SecretStorageError, FileNotFoundError) as exc:
+    except (ConfigError, SecretStorageError, FileNotFoundError) as exc:
         _fail(str(exc))
         return
 
@@ -264,7 +405,10 @@ def serve_cmd(stdio: bool, log_file: Path | None) -> None:
         raise SystemExit(exit_code)
 
 
-@main.group("service", help="OS 백그라운드 서비스(macOS launchd / Windows 작업 스케줄러)를 관리한다.")
+@main.group(
+    "service",
+    help="OS 백그라운드 서비스(macOS launchd / Windows 작업 스케줄러)를 관리한다.",
+)
 def service_group() -> None:
     """백그라운드 서비스 제어 서브그룹."""
 
@@ -280,11 +424,12 @@ def service_install_cmd() -> None:
         _fail(str(exc))
         return
 
+    endpoint_url = format_http_url(cfg.server.host, cfg.server.port, "/mcp")
     click.echo("백그라운드 서비스를 등록하고 시작했습니다.")
     if artifact is not None:
         click.echo(f"- 서비스 정의 파일: {artifact}")
     click.echo(f"- 로그 파일:       {get_log_file_path()}")
-    click.echo(f"- 엔드포인트:      http://{cfg.server.host}:{cfg.server.port}/mcp")
+    click.echo(f"- 엔드포인트:      {endpoint_url}")
 
 
 @service_group.command("uninstall", help="백그라운드 서비스를 중지하고 등록 해제한다.")
@@ -340,7 +485,9 @@ def service_status_cmd() -> None:
         _fail(str(exc))
         return
 
-    state_label = "실행 중" if st.running else ("등록됨(중지)" if st.installed else "미등록")
+    state_label = (
+        "실행 중" if st.running else ("등록됨(중지)" if st.installed else "미등록")
+    )
     click.echo(f"상태: {state_label}")
     click.echo(f"상세: {st.detail}")
 
@@ -404,8 +551,19 @@ def doctor_cmd() -> None:
     show_default=True,
     help="설정 형식을 출력할 대상 클라이언트",
 )
-@click.option("--name", type=str, default="atlassian", show_default=True, help="클라이언트에 등록할 MCP 서버 이름")
-@click.option("--port", type=int, default=None, help="포트 오버라이드 (미지정 시 설정 파일 또는 기본 포트)")
+@click.option(
+    "--name",
+    type=str,
+    default="atlassian",
+    show_default=True,
+    help="클라이언트에 등록할 MCP 서버 이름",
+)
+@click.option(
+    "--port",
+    type=int,
+    default=None,
+    help="포트 오버라이드 (미지정 시 설정 파일 또는 기본 포트)",
+)
 def client_config_cmd(client: str, name: str, port: int | None) -> None:
     """클라이언트별 MCP 연결 스니펫을 생성한다."""
     host = DEFAULT_HOST
@@ -419,8 +577,7 @@ def client_config_cmd(client: str, name: str, port: int | None) -> None:
         except ConfigError:
             resolved_port = DEFAULT_PORT
 
-    connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    url = f"http://{connect_host}:{resolved_port}/mcp"
+    url = format_http_url(host, resolved_port, "/mcp")
     target = client.lower()
 
     if target == "generic":

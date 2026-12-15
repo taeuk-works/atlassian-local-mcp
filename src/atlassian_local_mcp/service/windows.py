@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import getpass
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from atlassian_local_mcp.config import AppConfig, get_log_file_path
+from atlassian_local_mcp.config import (
+    CONFIG_ENV_VAR,
+    AppConfig,
+    get_log_file_path,
+)
 from atlassian_local_mcp.service import ServiceError, ServiceManager, ServiceStatus
 
 TASK_NAME = "AtlassianLocalMCP"
@@ -28,6 +35,23 @@ def resolve_windows_python(python_executable: str | None = None) -> str:
     return str(exe_path)
 
 
+def get_current_windows_user() -> str:
+    """현재 로그인 사용자 식별자(DOMAIN\\USER 또는 username)를 반환한다."""
+    username = os.environ.get("USERNAME", "").strip() or getpass.getuser()
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    if domain and "\\" not in username:
+        return f"{domain}\\{username}"
+    return username
+
+
+def _quote_windows_command(command: str) -> str:
+    """실행 경로에 공백이 포함된 경우 Windows Task Scheduler용으로 따옴표 인용한다."""
+    stripped = command.strip()
+    if " " in stripped and not (stripped.startswith('"') and stripped.endswith('"')):
+        return f'"{stripped}"'
+    return stripped
+
+
 def build_task_scheduler_xml(
     cfg: AppConfig,
     *,
@@ -35,15 +59,27 @@ def build_task_scheduler_xml(
     log_file: Path | None = None,
     task_name: str = TASK_NAME,
     author: str = "atlassian-local-mcp",
+    user_id: str | None = None,
+    config_env_override: str | None = None,
 ) -> bytes:
     """Windows Task Scheduler 등록용 UTF-16 XML 바이트를 생성한다."""
     _ = (cfg, task_name)
-    py_exe = resolve_windows_python(python_executable)
+    py_exe = _quote_windows_command(resolve_windows_python(python_executable))
     log_path = log_file if log_file is not None else get_log_file_path()
+    resolved_user = (user_id or get_current_windows_user()).strip()
+    cfg_override = (
+        config_env_override
+        if config_env_override is not None
+        else os.environ.get(CONFIG_ENV_VAR, "").strip()
+    )
 
     ET.register_namespace("", TASK_XML_NAMESPACE)
 
-    def _el(tag: str, text: str | None = None, attrib: dict[str, str] | None = None) -> ET.Element:
+    def _el(
+        tag: str,
+        text: str | None = None,
+        attrib: dict[str, str] | None = None,
+    ) -> ET.Element:
         elem = ET.Element(f"{{{TASK_XML_NAMESPACE}}}{tag}", attrib or {})
         if text is not None:
             elem.text = text
@@ -57,22 +93,26 @@ def build_task_scheduler_xml(
     reg_info.append(_el("Description", "Atlassian Local MCP Server (ONLOGON background task)"))
     task.append(reg_info)
 
-    # 로그인 시 자동 실행 트리거 (ONLOGON)
+    # 로그인 시 자동 실행 트리거 (ONLOGON, 현재 사용자 대상)
     triggers = _el("Triggers")
     logon_trigger = _el("LogonTrigger")
     logon_trigger.append(_el("Enabled", "true"))
+    if resolved_user:
+        logon_trigger.append(_el("UserId", resolved_user))
     triggers.append(logon_trigger)
     task.append(triggers)
 
     # 실행 주체 (현재 대화형 사용자, 최소 권한)
     principals = _el("Principals")
     principal = _el("Principal", attrib={"id": "Author"})
+    if resolved_user:
+        principal.append(_el("UserId", resolved_user))
     principal.append(_el("LogonType", "InteractiveToken"))
     principal.append(_el("RunLevel", "LeastPrivilege"))
     principals.append(principal)
     task.append(principals)
 
-    # 실행 정책 설정
+    # 실행 정책 설정 (RestartOnFailure는 Windows 스키마 기준 최소 PT1M, Count 1~255)
     settings = _el("Settings")
     settings.append(_el("MultipleInstancesPolicy", "IgnoreNew"))
     settings.append(_el("DisallowStartIfOnBatteries", "false"))
@@ -86,26 +126,28 @@ def build_task_scheduler_xml(
     settings.append(_el("ExecutionTimeLimit", "PT0S"))
 
     restart = _el("RestartOnFailure")
-    restart.append(_el("Interval", "PT30S"))
-    restart.append(_el("Count", "999"))
+    restart.append(_el("Interval", "PT1M"))
+    restart.append(_el("Count", "10"))
     settings.append(restart)
     task.append(settings)
 
     # 실행 커맨드
+    arg_parts = ["-m atlassian_local_mcp serve"]
+    if cfg_override:
+        arg_parts.append(f'--config "{cfg_override}"')
+    arg_parts.append(f'--log-file "{log_path}"')
+
     actions = _el("Actions", attrib={"Context": "Author"})
     exec_action = _el("Exec")
     exec_action.append(_el("Command", py_exe))
-    exec_action.append(
-        _el("Arguments", f'-m atlassian_local_mcp serve --log-file "{log_path}"')
-    )
+    exec_action.append(_el("Arguments", " ".join(arg_parts)))
     actions.append(exec_action)
     task.append(actions)
 
     ET.indent(task, space="  ")
     tree = ET.ElementTree(task)
     # Windows schtasks /XML은 UTF-16 인코딩을 표준으로 요구한다.
-    xml_bytes = ET.tostring(tree.getroot(), encoding="utf-16", xml_declaration=True)
-    return xml_bytes
+    return ET.tostring(tree.getroot(), encoding="utf-16", xml_declaration=True)
 
 
 class WindowsServiceManager(ServiceManager):
@@ -133,6 +175,7 @@ class WindowsServiceManager(ServiceManager):
                 cmd,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 check=False,
             )
         except OSError as exc:
@@ -187,9 +230,20 @@ class WindowsServiceManager(ServiceManager):
         """실행 중인 작업을 중지한다."""
         self._run_schtasks(["/End", "/TN", self.task_name], check=False)
 
-    def restart(self) -> None:
-        """작업을 중지한 뒤 다시 실행한다."""
+    def restart(
+        self,
+        *,
+        wait_timeout: float = 5.0,
+        poll_interval: float = 0.25,
+    ) -> None:
+        """작업을 중지한 뒤 실제로 종료될 때까지 짧게 대기 후 다시 실행한다."""
         self.stop()
+        deadline = time.monotonic() + wait_timeout
+        while time.monotonic() < deadline:
+            st = self.status()
+            if not st.running:
+                break
+            time.sleep(poll_interval)
         self.start()
 
     def status(self) -> ServiceStatus:
