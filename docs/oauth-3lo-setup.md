@@ -98,7 +98,7 @@ Atlassian Developer Console에서 개인 OAuth 2.0 (3LO) 앱을 생성하고 프
 1. 좌측 메뉴 **Settings**에서 **Client ID**와 **Secret**을 복사합니다.
 2. 아래 명령으로 설정 파일 생성 및 보안 저장소 등록을 진행합니다.
    ```bash
-   atlassian-local-mcp init --profile standard --port 9871
+   atlassian-local-mcp init --profile standard --port 47871
    atlassian-local-mcp auth
    ```
 3. 브라우저 동의 화면에서 대상 사이트(`https://your-org.atlassian.net`)를 선택하고 **Accept**를 클릭합니다. `auth` 명령이 `cloud_id`를 자동으로 탐지해 저장합니다.

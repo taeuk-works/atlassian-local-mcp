@@ -64,20 +64,20 @@ def test_client_config_command_all_clients_and_ipv6(
     assert "[mcp_servers.atlassian]" in res_codex.output
     assert 'url = "http://127.0.0.1:9875/mcp"' in res_codex.output
 
-    # IPv6 루프백 설정 시 http://[::1]:9871/mcp 포맷 확인
+    # IPv6 루프백 설정 시 http://[::1]:47871/mcp 포맷 확인
     cfg_path = tmp_path / "ipv6.toml"
     save_config(
         AppConfig(
             atlassian=AtlassianConfig(site_url="https://example.atlassian.net"),
             oauth=OAuthConfig(client_id="demo-client"),
-            server=ServerConfig(host="::1", port=9871),
+            server=ServerConfig(host="::1", port=47871),
         ),
         cfg_path,
     )
     monkeypatch.setenv(CONFIG_ENV_VAR, str(cfg_path))
     res_v6 = runner.invoke(main, ["client-config", "--client", "generic"])
     assert res_v6.exit_code == 0
-    assert json.loads(res_v6.output)["mcpServers"]["atlassian"]["url"] == "http://[::1]:9871/mcp"
+    assert json.loads(res_v6.output)["mcpServers"]["atlassian"]["url"] == "http://[::1]:47871/mcp"
 
 
 def test_init_non_interactive_envvar_and_preserves_existing_fields(
@@ -110,7 +110,7 @@ def test_init_non_interactive_envvar_and_preserves_existing_fields(
                 scope_override="read:jira-work offline_access",
             ),
             server=ServerConfig(
-                port=9871,
+                port=47871,
                 profile="standard",
                 ca_bundle="/etc/ssl/corp.pem",
                 extra_tools=["custom_tool"],

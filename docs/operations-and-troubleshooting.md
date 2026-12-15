@@ -2,7 +2,7 @@
 
 ## 1. 백그라운드 서비스 운영 (macOS · Windows)
 
-`atlassian-local-mcp`는 로컬 HTTP 데몬(`http://127.0.0.1:9871/mcp`)으로 상시 실행하는 것을 기본으로 합니다.
+`atlassian-local-mcp`는 로컬 HTTP 데몬(`http://127.0.0.1:47871/mcp`)으로 상시 실행하는 것을 기본으로 합니다.
 
 | 작업 | CLI 명령어 | macOS (`launchd`) / Windows (작업 스케줄러 `AtlassianLocalMCP`) 동작 |
 | --- | --- | --- |
@@ -29,7 +29,7 @@
 
 ## 2. AI 클라이언트 연결
 
-모든 AI 클라이언트는 `stdio` 방식이 아닌 **공유 HTTP MCP 엔드포인트(`http://127.0.0.1:9871/mcp`)** 로 연결해야 합니다. 아래 명령으로 클라이언트별 설정 스니펫을 출력할 수 있습니다.
+모든 AI 클라이언트는 `stdio` 방식이 아닌 **공유 HTTP MCP 엔드포인트(`http://127.0.0.1:47871/mcp`)** 로 연결해야 합니다. 아래 명령으로 클라이언트별 설정 스니펫을 출력할 수 있습니다.
 
 ```bash
 atlassian-local-mcp client-config --client <generic|claude|antigravity|codex>
@@ -40,7 +40,7 @@ atlassian-local-mcp client-config --client <generic|claude|antigravity|codex>
 | **Claude Code** | `atlassian-local-mcp client-config --client claude` | 출력된 `claude mcp add` 명령 실행 또는 `~/.claude.json`의 `mcpServers`에 HTTP URL 등록 |
 | **Antigravity** | `atlassian-local-mcp client-config --client antigravity` | 출력된 MCP 설정 JSON 블록을 Antigravity MCP 설정(`mcp_config.json` 등)에 병합 |
 | **Codex** | `atlassian-local-mcp client-config --client codex` | 출력된 TOML 블록을 Codex 설정(`~/.codex/config.toml`)에 추가 |
-| **기타 범용 클라이언트** | `atlassian-local-mcp client-config --client generic` | 출력된 URL(`http://127.0.0.1:9871/mcp`)과 HTTP(Streamable MCP) 전송 규격을 클라이언트 설정에 입력 |
+| **기타 범용 클라이언트** | `atlassian-local-mcp client-config --client generic` | 출력된 URL(`http://127.0.0.1:47871/mcp`)과 HTTP(Streamable MCP) 전송 규격을 클라이언트 설정에 입력 |
 
 연결 후 대상 사이트(예: `https://your-org.atlassian.net`)의 Confluence 스페이스(`DOCS`)나 Jira 프로젝트(`PROJ`)를 조회해 정상 동작을 확인합니다.
 
@@ -82,7 +82,7 @@ Confluence·Jira 첨부파일 업로드 및 다운로드 도구는 Path Traversa
 
 | 증상 / 오류 | 추정 원인 | 대응 절차 |
 | --- | --- | --- |
-| **포트 `9871` 바인딩 실패**<br>(`Address already in use`) | 다른 프로세스나 이전 좀비 프로세스가 `9871` 점유 | 1. 점유 프로세스 확인: macOS `lsof -i :9871` / Windows `netstat -ano \| findstr 9871`<br>2. 기존 프로세스 종료 후 `service restart`, 또는 `init --port <다른포트>`로 변경 |
+| **포트 `47871` 바인딩 실패**<br>(`Address already in use`) | 다른 프로세스나 이전 좀비 프로세스가 `47871` 점유 | 1. 점유 프로세스 확인: macOS `lsof -i :47871` / Windows `netstat -ano \| findstr 47871`<br>2. 기존 프로세스 종료 후 `service restart`, 또는 `init --port <다른포트>`로 변경 |
 | **`auth` 실행 시 `8080` 콜백 수신 실패** | `localhost:8080`을 다른 개발 서버가 사용 중이거나 Developer Console Callback URL 불일치 | 1. `8080` 포트를 점유한 로컬 서버를 일시 중지<br>2. Developer Console의 Callback URL이 정확히 `http://localhost:8080/callback`인지 확인 |
 | **OAuth 토큰 만료 / `invalid_grant`** | 1. 장기간 미사용으로 Refresh Token 만료<br>2. `--stdio` 다중 세션 실행으로 Refresh Token Rotation 충돌 발생 | 1. 실행 중인 `--stdio` 프로세스가 있다면 모두 종료<br>2. `atlassian-local-mcp auth` 재실행 후 `atlassian-local-mcp service restart`<br>3. `atlassian-local-mcp doctor`로 정상 복구 확인 |
 | **특정 Confluence/Jira 도구 호출 시 `401`/`403` 또는 권한 오류** | 1. Developer Console에서 스코프 누락<br>2. 스코프 추가 후 `auth` 재승인 미실행<br>3. `readonly` 프로파일에서 쓰기 도구 호출 | 1. `atlassian-local-mcp scopes --profile standard`와 Console 권한 대조<br>2. [재승인 절차](oauth-3lo-setup.md#권한스코프-변경-후-재승인-절차) 수행<br>3. 쓰기 작업이 필요하면 `init --profile standard` 전환 |

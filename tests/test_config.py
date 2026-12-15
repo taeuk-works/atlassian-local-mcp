@@ -92,11 +92,11 @@ def test_is_loopback_host(host: str, expected: bool) -> None:
 @pytest.mark.parametrize(
     ("host", "port", "path", "expected"),
     [
-        ("127.0.0.1", 9871, "/mcp", "http://127.0.0.1:9871/mcp"),
-        ("0.0.0.0", 9871, "/mcp", "http://127.0.0.1:9871/mcp"),
-        ("::1", 9871, "/mcp", "http://[::1]:9871/mcp"),
-        ("[::1]", 9871, "/mcp", "http://[::1]:9871/mcp"),
-        ("::", 9871, "/mcp", "http://[::1]:9871/mcp"),
+        ("127.0.0.1", 47871, "/mcp", "http://127.0.0.1:47871/mcp"),
+        ("0.0.0.0", 47871, "/mcp", "http://127.0.0.1:47871/mcp"),
+        ("::1", 47871, "/mcp", "http://[::1]:47871/mcp"),
+        ("[::1]", 47871, "/mcp", "http://[::1]:47871/mcp"),
+        ("::", 47871, "/mcp", "http://[::1]:47871/mcp"),
         ("localhost", 8080, "mcp", "http://localhost:8080/mcp"),
     ],
 )
