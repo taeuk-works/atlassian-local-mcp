@@ -16,7 +16,7 @@
 
 - **처음 설치하고 연결할 때**
   - [ ] [OAuth 2.0 (3LO) 앱 설정 가이드](oauth-3lo-setup.md)에 따라 앱 생성 및 스코프 선택
-  - [ ] `uv tool install --native-tls git+https://github.com/<owner>/atlassian-local-mcp.git` (또는 `pipx`) 설치
+  - [ ] `uv tool install --native-tls git+https://github.com/taeuk-works/atlassian-local-mcp.git` (또는 `pipx`) 설치
   - [ ] `atlassian-local-mcp init` → `atlassian-local-mcp auth` → `atlassian-local-mcp service install` 실행
   - [ ] [AI 클라이언트 연결 방법](operations-and-troubleshooting.md#2-ai-클라이언트-연결)에 따라 클라이언트 등록 후 `atlassian-local-mcp doctor` 확인
 - **읽기 전용(`readonly`) ↔ 표준(`standard`) 프로파일을 전환할 때**
