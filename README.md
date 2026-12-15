@@ -33,10 +33,10 @@ Atlassian Cloud(Confluence · Jira)용 개인 OAuth 2.0 (3LO) 기반 **단일 �
 
    ```bash
    # uv 사용 시 (권장)
-   uv tool install --native-tls git+https://github.com/<owner>/atlassian-local-mcp.git
+   uv tool install --native-tls git+https://github.com/taeuk-works/atlassian-local-mcp.git
 
    # pipx 사용 시
-   pipx install git+https://github.com/<owner>/atlassian-local-mcp.git
+   pipx install git+https://github.com/taeuk-works/atlassian-local-mcp.git
    ```
 
 3. **초기 설정 및 OAuth 인증**
