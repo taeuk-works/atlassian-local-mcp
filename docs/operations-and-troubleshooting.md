@@ -12,8 +12,8 @@
 | 서비스 재시작 | `atlassian-local-mcp service restart` | 설정(`config.toml`) 변경·재인증 후 프로세스 재기동 |
 | 서비스 상태 확인 | `atlassian-local-mcp service status` | 등록 여부, PID, 실행 상태 출력 |
 | 서비스 제거 | `atlassian-local-mcp service uninstall` | 서비스 중지 및 OS 스케줄러/에이전트 등록 해제 |
-| 로그 조회 | `atlassian-local-mcp logs -n 100` | 최근 100줄 로그 출력 (`-n` 생략 시 기본값 사용) |
-| 포그라운드 실행 | `atlassian-local-mcp serve` | 디버깅용 직접 실행 (`--stdio` 옵션은 단일 테스트 전용) |
+| 로그 조회 | `atlassian-local-mcp logs -n 100 [-f\|--follow]` | 최근 100줄 로그 출력 및 `-f/--follow`로 실시간 추적 |
+| 포그라운드 실행 | `atlassian-local-mcp serve [--log-file <path>] [--config <path>]` | 디버깅용 직접 실행 (`--stdio` 옵션은 단일 테스트 전용) |
 
 > **주의 (`--stdio` 사용 제한):** 여러 AI 세션에서 `atlassian-local-mcp serve --stdio`를 동시에 띄우면 Atlassian OAuth 2.0 Refresh Token Rotation 경쟁으로 토큰이 즉시 무효화됩니다. 평소에는 반드시 `service install` 기반의 단일 HTTP 서버를 사용하세요.
 
@@ -65,15 +65,16 @@ Confluence·Jira 첨부파일 업로드 및 다운로드 도구는 Path Traversa
 
 ## 4. `doctor` 출력 해석
 
-`atlassian-local-mcp doctor`는 로컬 서비스부터 Atlassian 인증, 실제 MCP 프로토콜 응답까지 5개 영역을 일괄 점검합니다.
+`atlassian-local-mcp doctor`는 로컬 설정부터 인증 상태, 서비스·MCP 프로토콜 응답까지 **6개 항목**을 일괄 점검합니다.
 
 | 점검 항목 | 정상 상태 의미 | 실패 시 우선 확인 사항 |
 | --- | --- | --- |
-| **1. 데몬 상태 (Service)** | `launchd` 또는 `AtlassianLocalMCP`가 실행 중 | `atlassian-local-mcp service status` / `service start` |
-| **2. 포트 리스닝 (Port)** | `127.0.0.1:9871` 포트가 정상 바인딩됨 | 포트 충돌 프로세스 확인 (`lsof` / `netstat`) |
-| **3. 보안 저장소 (Keychain)** | OS 보안 저장소에서 Client Secret 및 토큰 조회 가능 | `init` 재실행 또는 OS 잠금 해제/권한 허용 |
-| **4. OAuth 토큰 상태 (Token)** | Access/Refresh Token 유효 및 만료 전 자동 갱신 가능 | `atlassian-local-mcp auth` 재인증 실행 |
-| **5. MCP 핸드셰이크 (`initialize`)** | `http://127.0.0.1:9871/mcp` JSON-RPC `initialize` 응답 성공 | `atlassian-local-mcp logs -n 100`으로 서버 내부 예외 확인 |
+| **1. 설정 파일 (`config.toml`)** | 설정 파일 존재·구문·`cloud_id` 및 프로파일/포트 설정 유효 | `atlassian-local-mcp init` 실행 또는 `ATLASSIAN_LOCAL_MCP_CONFIG` 경로 확인 |
+| **2. OAuth 시크릿 (OS 보안 저장소)** | macOS Keychain / Windows Credential Manager에서 Client Secret 조회 가능 | `init` 재실행 또는 OS 보안 저장소 잠금 해제·권한 허용 |
+| **3. OAuth 토큰 (토큰 파일 · 폴백)** | `~/.mcp-atlassian/oauth-<client_id>.json`(Windows: `%USERPROFILE%\.mcp-atlassian\oauth-<client_id>.json`) 또는 OS 보안 저장소 폴백에서 토큰 로드 및 만료 잔여 시간 정상 | `atlassian-local-mcp auth` 재인증 실행 |
+| **4. 첨부 디렉터리 (`~/.mcp-atlassian/files`)** | 허용 루트 디렉터리 존재 및 읽기/쓰기 권한 정상 | `~/.mcp-atlassian/files/` 또는 `%USERPROFILE%\.mcp-atlassian\files\` 생성 및 권한 확인 |
+| **5. 백그라운드 서비스 상태** | `launchd` 또는 `AtlassianLocalMCP` 작업 실행 중 | `atlassian-local-mcp service status` / `service install` / `service start` |
+| **6. MCP `initialize` HTTP 헬스체크** | 시스템 프록시를 우회해 `127.0.0.1:<port>/mcp`로 JSON-RPC `initialize` 요청·응답 성공 | `atlassian-local-mcp logs -n 100`으로 포트 충돌·서버 내부 예외 확인 |
 
 ---
 
@@ -85,6 +86,6 @@ Confluence·Jira 첨부파일 업로드 및 다운로드 도구는 Path Traversa
 | **`auth` 실행 시 `8080` 콜백 수신 실패** | `localhost:8080`을 다른 개발 서버가 사용 중이거나 Developer Console Callback URL 불일치 | 1. `8080` 포트를 점유한 로컬 서버를 일시 중지<br>2. Developer Console의 Callback URL이 정확히 `http://localhost:8080/callback`인지 확인 |
 | **OAuth 토큰 만료 / `invalid_grant`** | 1. 장기간 미사용으로 Refresh Token 만료<br>2. `--stdio` 다중 세션 실행으로 Refresh Token Rotation 충돌 발생 | 1. 실행 중인 `--stdio` 프로세스가 있다면 모두 종료<br>2. `atlassian-local-mcp auth` 재실행 후 `atlassian-local-mcp service restart`<br>3. `atlassian-local-mcp doctor`로 정상 복구 확인 |
 | **특정 Confluence/Jira 도구 호출 시 `401`/`403` 또는 권한 오류** | 1. Developer Console에서 스코프 누락<br>2. 스코프 추가 후 `auth` 재승인 미실행<br>3. `readonly` 프로파일에서 쓰기 도구 호출 | 1. `atlassian-local-mcp scopes --profile standard`와 Console 권한 대조<br>2. [재승인 절차](oauth-3lo-setup.md#권한스코프-변경-후-재승인-절차) 수행<br>3. 쓰기 작업이 필요하면 `init --profile standard` 전환 |
-| **사내 프록시 / 사설 CA 인증서 오류**<br>(`CERTIFICATE_VERIFY_FAILED`) | 사내 SSL 복호화 프록시 또는 사설 루트 CA를 Python/uv가 신뢰하지 못함 | 1. 설치 시 `uv tool install --native-tls ...` 사용<br>2. OS 신뢰 저장소(macOS 키체인 / Windows 인증서 저장소)에 사내 루트 CA 등록 확인<br>3. 필요 시 `SSL_CERT_FILE` 또는 `REQUESTS_CA_BUNDLE` 환경변수에 사내 CA PEM 경로 지정 후 `service restart` |
+| **사내 프록시 / 사설 CA 인증서 오류**<br>(`CERTIFICATE_VERIFY_FAILED`) | 사내 SSL 복호화 프록시 또는 사설 루트 CA를 신뢰하지 못함 (백그라운드 서비스는 셸의 `SSL_CERT_FILE`을 상속하지 않음) | 1. 설치 시 `uv tool install --native-tls ...` 사용<br>2. 기본값(`use_system_truststore = true`)으로 OS 신뢰 저장소를 자동 신뢰하므로 macOS 키체인/Windows 인증서 저장소에 사내 루트 CA 등록 확인<br>3. 별도 PEM 파일이 필요하면 `config.toml`의 `[server]` 섹션에 `ca_bundle = "/path/to/corp-ca.pem"` 추가 후 `atlassian-local-mcp service restart` 실행 |
 | **OS 보안 저장소 접근 실패** | macOS Keychain 잠금 또는 Windows Credential Manager 접근 권한/세션 문제 | 1. GUI 로그인 세션에서 터미널 실행 (원격 SSH 세션에서는 Keychain 잠금 해제 필요)<br>2. `atlassian-local-mcp init`으로 Client Secret 재저장 |
 | **첨부파일 경로 거부 오류** | 허용 루트 외부 경로 지정 | 파일을 macOS `~/.mcp-atlassian/files/` 또는 Windows `%USERPROFILE%\.mcp-atlassian\files\` 하위로 이동 후 재시도 |

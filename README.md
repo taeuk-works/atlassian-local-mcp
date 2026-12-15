@@ -17,7 +17,7 @@ Atlassian Cloud(Confluence · Jira)용 개인 OAuth 2.0 (3LO) 기반 **단일 �
 │ Codex / 기타 MCP │──┘                            └─────────────┬─────────────┘  Refresh Token Rotation   └─────────────────┘
 └──────────────────┘                                             │
                                                                  ▼
-                                                   OS 보안 저장소 (Keychain / Credential Manager)
+                               OS 보안 저장소(Client Secret·폴백) / 토큰 파일(~/.mcp-atlassian)
 ```
 
 ---
@@ -55,7 +55,7 @@ Atlassian Cloud(Confluence · Jira)용 개인 OAuth 2.0 (3LO) 기반 **단일 �
    ```
 
 5. **상태 점검 및 AI 클라이언트 연결**
-   - `doctor`로 데몬·포트·키체인·토큰·JSON-RPC 응답을 일괄 확인하고, `client-config` 출력값을 AI 클라이언트에 등록합니다.
+   - `doctor`로 설정·시크릿·토큰·첨부 디렉터리·서비스·JSON-RPC `initialize` 6개 항목을 일괄 확인하고, `client-config` 출력값을 AI 클라이언트에 등록합니다.
 
    ```bash
    atlassian-local-mcp doctor
@@ -68,14 +68,14 @@ Atlassian Cloud(Confluence · Jira)용 개인 OAuth 2.0 (3LO) 기반 **단일 �
 
 | 명령어 | 설명 |
 | --- | --- |
-| `atlassian-local-mcp init [--profile standard\|readonly] [--port 9871]` | 대화형 설정 파일 생성 및 OS 보안 저장소에 Client Secret 저장 |
+| `atlassian-local-mcp init [--profile standard\|readonly] [--port 9871] [--non-interactive]` | 설정 파일 생성 및 OS 보안 저장소에 Client Secret 저장 (`ATLASSIAN_OAUTH_CLIENT_SECRET` 환경변수 지원, 재실행 시 기존 `cloud_id` 보존) |
 | `atlassian-local-mcp auth` | OAuth 2.0 3LO 브라우저 동의 진행 및 `cloud_id` 자동 탐지·저장 |
-| `atlassian-local-mcp serve [--stdio]` | 포그라운드 실행 (디버깅용; 다중 세션 공유는 서비스 모드 권장) |
+| `atlassian-local-mcp serve [--stdio] [--log-file <path>] [--config <path>]` | 포그라운드 실행 (디버깅용; 다중 세션 공유는 서비스 모드 권장) |
 | `atlassian-local-mcp service <install\|uninstall\|start\|stop\|restart\|status>` | 백그라운드 서비스 등록·제거·제어·상태 조회 |
-| `atlassian-local-mcp logs [-n 100]` | 서비스 로그 출력 (기본 최근 100줄 등 줄 수 지정) |
-| `atlassian-local-mcp doctor` | 데몬·포트·보안 저장소·토큰 만료·JSON-RPC `initialize` 일괄 점검 |
-| `atlassian-local-mcp client-config [--client generic\|claude\|antigravity\|codex]` | AI 클라이언트별 HTTP MCP 연결 설정 스니펫 생성 |
-| `atlassian-local-mcp scopes [--profile standard\|readonly]` | 프로파일별 필요한 OAuth 스코프 목록 출력 |
+| `atlassian-local-mcp logs [-n 100] [-f\|--follow]` | 서비스 로그 출력 (줄 수 지정 및 실시간 추적) |
+| `atlassian-local-mcp doctor` | 설정·시크릿·토큰·첨부 디렉터리·서비스·MCP `initialize` 6개 항목 일괄 점검 |
+| `atlassian-local-mcp client-config [--client generic\|claude\|antigravity\|codex] [--name <이름>] [--port <포트>]` | AI 클라이언트별 HTTP MCP 연결 설정 스니펫 생성 |
+| `atlassian-local-mcp scopes [--profile standard\|readonly] [--raw]` | 프로파일별 필요한 OAuth 스코프 목록 출력 (`--raw`는 공백 구분 원문 출력) |
 
 ---
 
@@ -96,7 +96,7 @@ Atlassian Cloud(Confluence · Jira)용 개인 OAuth 2.0 (3LO) 기반 **단일 �
 | 보안 계층 | 적용 방식 |
 | --- | --- |
 | **네트워크 격리** | `127.0.0.1`(루프백) 전용 바인딩으로 외부 네트워크 접근 차단 |
-| **시크릿 보호** | Client Secret, Access/Refresh Token을 `config.toml` 평문이 아닌 OS 보안 저장소에 저장 |
+| **시크릿·토큰 보호** | Client Secret은 OS 보안 저장소(Keychain / Credential Manager)에 저장하고, OAuth 토큰은 전용 토큰 파일(`~/.mcp-atlassian/oauth-<client_id>.json`) 또는 OS 보안 저장소 폴백으로 관리 (`config.toml` 평문 저장 배제) |
 | **최소 권한 프로파일** | `standard`(60개 도구 / 25개 스코프, 파괴적 도구 6개 제외) 및 `readonly`(37개 도구 / 17개 스코프) 제공 |
 | **첨부파일 Path Guard** | 지정된 허용 루트(`~/.mcp-atlassian/files/` 또는 `%USERPROFILE%\.mcp-atlassian\files\`) 외 경로 접근 차단 |
 
